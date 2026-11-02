@@ -25,7 +25,7 @@ on:
 jobs:
   linux-wheels:
     name: Wheels (manylinux ${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -134,7 +134,7 @@ jobs:
     name: Upload release to PyPI
     # Both build jobs, so a release never goes out with a partial platform set.
     needs: [linux-wheels, native-wheels]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: pypi
     permissions:
       # Mandatory for Trusted Publishing
