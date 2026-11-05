@@ -177,6 +177,47 @@ TEST(two_joints_claiming_one_child_is_an_ambiguous_parent)
     CHECK(tree.joint_by_child("forearm")->name == "elbow");
 }
 
+TEST(an_ambiguous_link_is_refused_by_resolve_chain_not_silently_picked)
+{
+    // "forearm" would resolve perfectly well through the first joint -- that is
+    // exactly the danger. Which of the two joints wins is an artifact of the
+    // order the schema happened to list them in, so a pose derived from it is a
+    // guess wearing the clothes of a measurement.
+    RobotDescription description = two_link_arm();
+    description.joints.push_back(make_joint("rogue", "base_link", "forearm", JointType::kFixed));
+    const RobotTree tree = RobotTree::build(description);
+    CHECK(tree.ambiguous_links().size() == 1);
+    CHECK(tree.ambiguous_links()[0] == "forearm");
+
+    const auto forearm = fk::resolve_chain(tree, "forearm");
+    CHECK(!forearm);
+    CHECK(forearm.error().code == ErrorCode::kAmbiguousParent);
+    CHECK(forearm.error().subject == "forearm");
+
+    // And everything hanging below it, or the whole sub-tree would inherit the
+    // same arbitrary pick one level down.
+    const auto camera = fk::resolve_chain(tree, "wrist_camera");
+    CHECK(!camera);
+    CHECK(camera.error().code == ErrorCode::kAmbiguousParent);
+
+    // Base telemetry is deliberately unaffected: the robot still reports where
+    // it is, it just cannot say where its forearm is.
+    const auto base = fk::resolve_chain(tree, "base_link");
+    CHECK(static_cast<bool>(base));
+    CHECK(base.value().joint_indices.empty());
+}
+
+TEST(an_unambiguous_tree_reports_no_ambiguous_links)
+{
+    const RobotTree tree = RobotTree::build(two_link_arm());
+    CHECK(tree.ambiguous_links().empty());
+    const auto chain = fk::resolve_chain(tree, "forearm");
+    CHECK(static_cast<bool>(chain));
+    CHECK(chain.value().required_joints.size() == 2);
+    CHECK(chain.value().required_joints[0] == "elbow");
+    CHECK(chain.value().required_joints[1] == "shoulder");
+}
+
 TEST(a_disconnected_description_reports_multiple_roots)
 {
     RobotDescription description = two_link_arm();

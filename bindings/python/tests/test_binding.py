@@ -280,6 +280,83 @@ def test_an_unknown_frame_raises():
     assert caught.value.subject == "nope"
 
 
+def test_resolve_chain_reports_the_path_and_the_joints_it_needs():
+    tree = RobotTree(two_link_arm())
+
+    camera = tree.resolve_chain("wrist_camera")
+    # Root-side first, so a caller can compose along it without reversing.
+    assert camera.joints == ("shoulder", "elbow")
+    assert camera.sensor_name == "wrist_camera"
+    # Sorted, which is a different order from the chain: the two are not the
+    # same list wearing different names.
+    assert camera.required_joints == ("elbow", "shoulder")
+
+    link = tree.resolve_chain("upper_arm")
+    assert link.joints == ("shoulder",)
+    assert link.sensor_name is None
+    assert link.required_joints == ("shoulder",)
+
+    base = tree.resolve_chain("base_link")
+    assert base.joints == ()
+    assert base.required_joints == ()
+
+
+def test_resolve_chain_names_a_mimic_source_not_the_mimic_itself():
+    description = two_link_arm()
+    joints = [
+        *description.joints,
+        JointDescription(
+            name="follower",
+            parent_link="forearm",
+            child_link="tip",
+            type=JointType.REVOLUTE,
+            mimic=MimicSpec(source_joint="elbow", multiplier=-1.0),
+        ),
+    ]
+    tree = RobotTree(
+        RobotDescription([*description.links, "tip"], joints, description.sensors)
+    )
+
+    chain = tree.resolve_chain("tip")
+    assert chain.joints == ("shoulder", "elbow", "follower")
+    # "follower" is actuated but its own position is never published, so what a
+    # caller must report is "elbow" -- named once, not twice.
+    assert chain.required_joints == ("elbow", "shoulder")
+
+
+def test_resolve_chain_refuses_a_link_with_two_parent_joints():
+    description = two_link_arm()
+    joints = [
+        *description.joints,
+        JointDescription(
+            name="rogue",
+            parent_link="base_link",
+            child_link="forearm",
+            type=JointType.FIXED,
+        ),
+    ]
+    tree = RobotTree(RobotDescription(description.links, joints, description.sensors))
+
+    # "forearm" would resolve perfectly well through the first joint. Which one
+    # wins is an artifact of description order, so a pose derived from it would
+    # be a guess wearing the clothes of a measurement.
+    for frame in ("forearm", "wrist_camera"):
+        with pytest.raises(GeometryError) as caught:
+            tree.resolve_chain(frame)
+        assert caught.value.code is ErrorCode.AMBIGUOUS_PARENT
+
+    # Base telemetry is deliberately unaffected.
+    assert tree.resolve_chain("base_link").joints == ()
+
+
+def test_resolve_chain_raises_for_an_unknown_frame():
+    tree = RobotTree(two_link_arm())
+    with pytest.raises(GeometryError) as caught:
+        tree.resolve_chain("nope")
+    assert caught.value.code is ErrorCode.UNKNOWN_FRAME
+    assert caught.value.subject == "nope"
+
+
 def test_frame_poses_returns_failures_instead_of_aborting_the_batch():
     tree = RobotTree(two_link_arm())
     results = tree.frame_poses(
@@ -382,6 +459,22 @@ def test_many_trees_and_poses_do_not_leak_handles():
 
 def test_core_version_is_reported():
     assert core_version().count(".") == 2
+
+
+def test_core_version_gate_pins_the_minor_and_floors_the_patch():
+    from cyberwave_geometry import _native
+
+    major, minor, patch = _native.REQUIRED_CORE_MINIMUM
+    assert (major, minor) == _native.REQUIRED_CORE_VERSION
+    assert _native._core_version_accepted((major, minor, patch))
+    assert _native._core_version_accepted((major, minor, patch + 1))
+    assert not _native._core_version_accepted((major, minor, patch - 1))
+    assert not _native._core_version_accepted((major, minor + 1, 0))
+    assert not _native._core_version_accepted((major, minor - 1, patch + 1))
+    assert not _native._core_version_accepted((major + 1, minor, patch))
+    # The loaded core passed the gate on import.
+    loaded = tuple(int(part) for part in core_version().split("."))
+    assert _native._core_version_accepted(loaded)
 
 
 def test_compat_passes_an_already_built_quaternion_through():

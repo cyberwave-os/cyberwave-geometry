@@ -152,6 +152,14 @@ public:
     const std::vector<Sensor>& sensors() const { return sensors_; }
     const std::vector<Error>& errors() const { return errors_; }
 
+    /// Links claimed as the child of more than one joint, sorted.
+    ///
+    /// The tree keeps the first such joint so that the rest of the topology
+    /// still builds, but that pick is an artifact of schema ordering, so
+    /// resolve_chain() refuses these links and everything below them rather
+    /// than deriving a pose from it. Base telemetry is unaffected.
+    const std::vector<std::string>& ambiguous_links() const { return ambiguous_links_; }
+
     /// Every selectable frame: declared links plus sensor frames, sorted.
     std::vector<std::string> frame_names() const;
 
@@ -179,6 +187,7 @@ private:
     std::vector<Joint> joints_;
     std::vector<Sensor> sensors_;
     std::vector<Error> errors_;
+    std::vector<std::string> ambiguous_links_;
     std::unordered_map<std::string, std::size_t> joint_index_by_name_;
     std::unordered_map<std::string, std::size_t> joint_index_by_child_;
     std::unordered_map<std::string, std::size_t> sensor_index_by_name_;

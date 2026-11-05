@@ -114,6 +114,25 @@ def _load() -> tuple[ctypes.CDLL, Path]:
 lib, library_path = _load()
 
 
+def _apply(signatures: list[tuple[str, list, object]]) -> None:
+    for name, argtypes, restype in signatures:
+        function = getattr(lib, name)
+        function.argtypes = argtypes
+        function.restype = restype
+
+
+#: The entry points the version gate itself calls. Declared and applied before
+#: everything else so that a stale core fails on the gate, which names the
+#: version it found, instead of inside _declare() with an AttributeError on
+#: whichever symbol this binding gained most recently.
+_VERSION_SIGNATURES: list[tuple[str, list, object]] = [
+    ("cw_geom_version", [], c_char_p),
+    ("cw_geom_version_parts", [POINTER(c_int32)] * 3, None),
+]
+
+_apply(_VERSION_SIGNATURES)
+
+
 def _declare() -> None:
     """Pin every signature.
 
@@ -122,8 +141,6 @@ def _declare() -> None:
     than as an exception.
     """
     signatures: list[tuple[str, list, object]] = [
-        ("cw_geom_version", [], c_char_p),
-        ("cw_geom_version_parts", [POINTER(c_int32)] * 3, None),
         ("cw_geom_error_name", [c_int32], c_char_p),
         # quaternion
         ("cw_geom_quat_identity", [], CQuat),
@@ -273,21 +290,42 @@ def _declare() -> None:
         ("cw_geom_pose_transform", [c_void_p], CTransform),
         ("cw_geom_pose_missing_count", [c_void_p], c_size_t),
         ("cw_geom_pose_missing_joint", [c_void_p, c_size_t], c_char_p),
+        ("cw_geom_resolve_chain", [c_void_p, c_char_p], c_void_p),
+        ("cw_geom_chain_destroy", [c_void_p], None),
+        ("cw_geom_chain_status", [c_void_p], c_int32),
+        ("cw_geom_chain_error_subject", [c_void_p], c_char_p),
+        ("cw_geom_chain_error_detail", [c_void_p], c_char_p),
+        ("cw_geom_chain_joint_count", [c_void_p], c_size_t),
+        ("cw_geom_chain_joint_name", [c_void_p, c_size_t], c_char_p),
+        ("cw_geom_chain_required_joint_count", [c_void_p], c_size_t),
+        ("cw_geom_chain_required_joint", [c_void_p, c_size_t], c_char_p),
+        ("cw_geom_chain_has_sensor", [c_void_p], c_int32),
+        ("cw_geom_chain_sensor_name", [c_void_p], c_char_p),
     ]
-    for name, argtypes, restype in signatures:
-        function = getattr(lib, name)
-        function.argtypes = argtypes
-        function.restype = restype
+    _apply(signatures)
 
 
-_declare()
+#: Oldest core this binding works with, as (major, minor, patch).
+#:
+#: The core's kVersionMajor/kVersionMinor must match exactly: a mismatch means
+#: a stale artifact -- a wheel or a Docker layer built either side of a rename
+#: -- and failing here beats failing at the call site with an AttributeError.
+#:
+#: The patch is a floor, because per common/geometry/CMakeLists.txt a surface
+#: addition bumps exactly the patch. Without it, a 0.2.0 core sails past the
+#: gate and then dies in _declare() with an AttributeError on
+#: cw_geom_resolve_chain -- the failure mode the gate exists to prevent. Raise
+#: it whenever this binding starts calling an entry point an earlier patch
+#: release did not have; a minor bump resets the whole tuple in one edit.
+REQUIRED_CORE_MINIMUM = (0, 2, 6)
+
+#: (major, minor) the core must match exactly.
+REQUIRED_CORE_VERSION = REQUIRED_CORE_MINIMUM[:2]
 
 
-#: Core version this binding was conformance-tested against. The core's own
-#: kVersionMajor/kVersionMinor must match: a mismatch means a stale artifact --
-#: a wheel or a Docker layer built either side of a rename -- and failing here
-#: beats failing at the call site with an AttributeError.
-REQUIRED_CORE_VERSION = (0, 2)
+def _core_version_accepted(loaded: tuple[int, int, int]) -> bool:
+    """Whether a core at ``loaded`` is the pinned minor at or above the floor."""
+    return loaded[:2] == REQUIRED_CORE_VERSION and loaded >= REQUIRED_CORE_MINIMUM
 
 
 def _check_core_version() -> None:
@@ -295,11 +333,12 @@ def _check_core_version() -> None:
     minor = c_int32()
     patch = c_int32()
     lib.cw_geom_version_parts(major, minor, patch)
-    loaded = (major.value, minor.value)
-    if loaded != REQUIRED_CORE_VERSION:
+    loaded = (major.value, minor.value, patch.value)
+    if not _core_version_accepted(loaded):
         raise ImportError(
-            f"cyberwave_geometry needs geometry core "
-            f"{REQUIRED_CORE_VERSION[0]}.{REQUIRED_CORE_VERSION[1]}.x, but "
+            "cyberwave_geometry needs geometry core "
+            f"{'.'.join(map(str, REQUIRED_CORE_MINIMUM))} or a later "
+            f"{REQUIRED_CORE_VERSION[0]}.{REQUIRED_CORE_VERSION[1]}.x patch, but "
             f"{library_path} is {major.value}.{minor.value}.{patch.value}.\n"
             "Rebuild it with:\n"
             "    cmake -S common/geometry -B build && cmake --build build\n"
@@ -308,6 +347,7 @@ def _check_core_version() -> None:
 
 
 _check_core_version()
+_declare()
 
 
 def check(status: int, subject: str = "", detail: str = "") -> None:

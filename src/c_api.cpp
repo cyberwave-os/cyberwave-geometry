@@ -78,6 +78,20 @@ struct cw_geom_pose
     std::vector<std::string> missing;
 };
 
+struct cw_geom_chain
+{
+    cw_geom_status status = CW_GEOM_OK;
+    std::string error_subject;
+    std::string error_detail;
+    // Names rather than the core's joint indices: an index is only meaningful
+    // against the tree that produced it, and handing one across the ABI would
+    // make a binding hold two handles in step to say anything about it.
+    std::vector<std::string> joint_names;
+    std::vector<std::string> required_joints;
+    bool has_sensor = false;
+    std::string sensor_name;
+};
+
 extern "C"
 {
 
@@ -839,6 +853,102 @@ extern "C"
             return kEmpty;
         }
         return pose->missing[index].c_str();
+    }
+
+    cw_geom_chain* cw_geom_resolve_chain(const cw_geom_tree* tree, const char* frame_name)
+    {
+        cw_geom_chain* handle = new (std::nothrow) cw_geom_chain();
+        if (handle == nullptr)
+        {
+            return nullptr;
+        }
+        if (tree == nullptr)
+        {
+            handle->status = CW_GEOM_ERR_NO_ROOT;
+            handle->error_detail = "tree handle is null";
+            return handle;
+        }
+
+        const auto result = fk::resolve_chain(tree->tree, frame_name == nullptr ? "" : frame_name);
+        if (!result)
+        {
+            handle->status = to_status(result.error().code);
+            handle->error_subject = result.error().subject;
+            handle->error_detail = result.error().detail;
+            return handle;
+        }
+
+        const fk::ChainResolution& chain = result.value();
+        handle->joint_names.reserve(chain.joint_indices.size());
+        for (const std::size_t index : chain.joint_indices)
+        {
+            // resolve_chain() only ever emits indices into the tree it was
+            // given, but this crosses an ABI: a bounds check here is cheaper
+            // than a caller's out-of-range read.
+            if (index < tree->tree.joints().size())
+            {
+                handle->joint_names.push_back(tree->tree.joints()[index].name);
+            }
+        }
+        handle->required_joints = chain.required_joints;
+        handle->has_sensor = chain.has_sensor;
+        handle->sensor_name = chain.sensor_name;
+        return handle;
+    }
+
+    void cw_geom_chain_destroy(cw_geom_chain* chain) { delete chain; }
+
+    cw_geom_status cw_geom_chain_status(const cw_geom_chain* chain)
+    {
+        return chain == nullptr ? CW_GEOM_OK : chain->status;
+    }
+
+    const char* cw_geom_chain_error_subject(const cw_geom_chain* chain)
+    {
+        return chain == nullptr ? kEmpty : chain->error_subject.c_str();
+    }
+
+    const char* cw_geom_chain_error_detail(const cw_geom_chain* chain)
+    {
+        return chain == nullptr ? kEmpty : chain->error_detail.c_str();
+    }
+
+    size_t cw_geom_chain_joint_count(const cw_geom_chain* chain)
+    {
+        return chain == nullptr ? 0 : chain->joint_names.size();
+    }
+
+    const char* cw_geom_chain_joint_name(const cw_geom_chain* chain, size_t index)
+    {
+        if (chain == nullptr || index >= chain->joint_names.size())
+        {
+            return kEmpty;
+        }
+        return chain->joint_names[index].c_str();
+    }
+
+    size_t cw_geom_chain_required_joint_count(const cw_geom_chain* chain)
+    {
+        return chain == nullptr ? 0 : chain->required_joints.size();
+    }
+
+    const char* cw_geom_chain_required_joint(const cw_geom_chain* chain, size_t index)
+    {
+        if (chain == nullptr || index >= chain->required_joints.size())
+        {
+            return kEmpty;
+        }
+        return chain->required_joints[index].c_str();
+    }
+
+    int32_t cw_geom_chain_has_sensor(const cw_geom_chain* chain)
+    {
+        return (chain != nullptr && chain->has_sensor) ? 1 : 0;
+    }
+
+    const char* cw_geom_chain_sensor_name(const cw_geom_chain* chain)
+    {
+        return chain == nullptr ? kEmpty : chain->sensor_name.c_str();
     }
 
 } // extern "C"

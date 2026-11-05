@@ -270,6 +270,38 @@ extern "C"
     CW_GEOM_API size_t cw_geom_pose_missing_count(const cw_geom_pose* pose);
     CW_GEOM_API const char* cw_geom_pose_missing_joint(const cw_geom_pose* pose, size_t index);
 
+    /* --- chain resolution ---------------------------------------------------- */
+
+    /* The unique base-to-frame path, and the joint state a frame depends on.
+     *
+     * cw_geom_compute_frame_pose() walks the same chain internally, so this is
+     * not needed to produce a pose. It is for a caller that has to describe a
+     * frame *before* any joint state exists -- a telemetry catalog row saying
+     * which joints must be reported before this frame can be derived at all,
+     * and whether it is derivable in the first place. Deriving that from a
+     * failed pose call would mean inventing joint values to ask with. */
+    typedef struct cw_geom_chain cw_geom_chain;
+
+    CW_GEOM_API cw_geom_chain* cw_geom_resolve_chain(const cw_geom_tree* tree, const char* frame_name);
+    CW_GEOM_API void cw_geom_chain_destroy(cw_geom_chain* chain);
+    /* CW_GEOM_OK means the chain resolved. Any other status means this frame has
+     * no unique derivable chain, and the error strings say why. */
+    CW_GEOM_API cw_geom_status cw_geom_chain_status(const cw_geom_chain* chain);
+    CW_GEOM_API const char* cw_geom_chain_error_subject(const cw_geom_chain* chain);
+    CW_GEOM_API const char* cw_geom_chain_error_detail(const cw_geom_chain* chain);
+    /* Joints along the chain, root-side first. */
+    CW_GEOM_API size_t cw_geom_chain_joint_count(const cw_geom_chain* chain);
+    CW_GEOM_API const char* cw_geom_chain_joint_name(const cw_geom_chain* chain, size_t index);
+    /* Joints whose *reported* position the frame depends on: actuated joints
+     * only, with a mimic joint replaced by the joint it mimics, since a mimic's
+     * own position is never published. Sorted and deduplicated. */
+    CW_GEOM_API size_t cw_geom_chain_required_joint_count(const cw_geom_chain* chain);
+    CW_GEOM_API const char* cw_geom_chain_required_joint(const cw_geom_chain* chain, size_t index);
+    /* 1 when the target frame is a sensor rather than a link; the sensor's
+     * extrinsic is the last transform composed into its pose. */
+    CW_GEOM_API int32_t cw_geom_chain_has_sensor(const cw_geom_chain* chain);
+    CW_GEOM_API const char* cw_geom_chain_sensor_name(const cw_geom_chain* chain);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

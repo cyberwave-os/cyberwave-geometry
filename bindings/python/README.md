@@ -72,6 +72,21 @@ Three outcomes, kept distinct on purpose: a pose, `available=False` with
 `GeometryError` for a structural problem. Collapsing any of them into a default
 pose is the failure mode this library prevents.
 
+`resolve_chain` answers the question a pose call cannot: what a frame *would*
+need, before any joint state exists.
+
+```python
+chain = tree.resolve_chain("tool")
+chain.joints           # ("j",) -- the path, root-side first
+chain.required_joints  # ("j",) -- sorted, mimic joints replaced by their sources
+chain.sensor_name      # set when the frame is a sensor rather than a link
+```
+
+It raises `GeometryError` when there is no unique path — an unknown frame, a
+cycle, an unsupported joint type, or a link two joints claim. That last one is
+refused rather than resolved through whichever joint the description listed
+first, because which one wins is an artifact of array order.
+
 ## GPS poses
 
 A position on Earth is `Geodetic(latitude_deg, longitude_deg, altitude_m)` --

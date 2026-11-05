@@ -12,6 +12,18 @@
 # consumer back, not about what the sources need.
 cmake_minimum_required(VERSION 3.14)
 
+# 0.2.6: exposed fk::resolve_chain over the C ABI (cw_geom_resolve_chain and
+#        the cw_geom_chain_* accessors) and the Python binding
+#        (RobotTree.resolve_chain) -- compute_frame_pose has always walked this
+#        chain internally; what was missing was a way to ask which joints a
+#        frame *would* need before any joint state exists. One traversal change
+#        rode along: a chain through a link two joints claim is now refused with
+#        ambiguous_parent instead of composed through whichever joint is listed
+#        first (CONVENTIONS.md section 5). The backend's own walk
+#        (twin_link_kinematics.py) still keeps the last joint; moving it onto
+#        resolve_chain is a follow-up. The golden case fk.pose.broken_tree.b
+#        moved from no_root to ambiguous_parent; that frame was unresolvable
+#        either way. No numeric change.
 # 0.2.5: added quat::nearest_from_matrix (cw_geom_quat_nearest_from_matrix):
 #        the proper rotation nearest an arbitrary 3x3, the deliberately lenient
 #        counterpart of from_matrix for frames built from measured axes. Every
@@ -41,7 +53,7 @@ cmake_minimum_required(VERSION 3.14)
 # whenever numeric behaviour changes and the patch when the surface grows, so a
 # stale artifact -- a wheel or a Docker layer built before the change -- fails
 # on its version pin rather than at the call site with an AttributeError.
-project(CyberwaveGeometry VERSION 0.2.5 LANGUAGES CXX)
+project(CyberwaveGeometry VERSION 0.2.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

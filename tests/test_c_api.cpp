@@ -315,4 +315,81 @@ TEST(the_geodetic_abi_reports_failures_as_a_status_and_tolerates_null_outs)
     CHECK(cwtest::near(bearing, 0.0, 1e-9));
 }
 
+TEST(a_resolved_chain_crosses_the_abi_with_its_required_joints)
+{
+    cw_geom_tree* tree = build_arm();
+    cw_geom_chain* chain = cw_geom_resolve_chain(tree, "wrist_camera");
+    CHECK(cw_geom_chain_status(chain) == CW_GEOM_OK);
+
+    // Root-side first, so a caller can compose along it without reversing.
+    CHECK(cw_geom_chain_joint_count(chain) == 2);
+    CHECK(std::strcmp(cw_geom_chain_joint_name(chain, 0), "shoulder") == 0);
+    CHECK(std::strcmp(cw_geom_chain_joint_name(chain, 1), "elbow") == 0);
+
+    // Required joints are sorted, which is a different order from the chain --
+    // the two are not the same list wearing different names.
+    CHECK(cw_geom_chain_required_joint_count(chain) == 2);
+    CHECK(std::strcmp(cw_geom_chain_required_joint(chain, 0), "elbow") == 0);
+    CHECK(std::strcmp(cw_geom_chain_required_joint(chain, 1), "shoulder") == 0);
+
+    CHECK(cw_geom_chain_has_sensor(chain) == 1);
+    CHECK(std::strcmp(cw_geom_chain_sensor_name(chain), "wrist_camera") == 0);
+
+    // Out of range yields an empty string rather than reading past the end.
+    CHECK(std::strcmp(cw_geom_chain_joint_name(chain, 99), "") == 0);
+    CHECK(std::strcmp(cw_geom_chain_required_joint(chain, 99), "") == 0);
+    cw_geom_chain_destroy(chain);
+
+    // A link target carries no sensor, and the base frame needs no joints.
+    cw_geom_chain* link = cw_geom_resolve_chain(tree, "upper_arm");
+    CHECK(cw_geom_chain_status(link) == CW_GEOM_OK);
+    CHECK(cw_geom_chain_has_sensor(link) == 0);
+    CHECK(cw_geom_chain_required_joint_count(link) == 1);
+    cw_geom_chain_destroy(link);
+
+    cw_geom_chain* base = cw_geom_resolve_chain(tree, "base_link");
+    CHECK(cw_geom_chain_status(base) == CW_GEOM_OK);
+    CHECK(cw_geom_chain_joint_count(base) == 0);
+    CHECK(cw_geom_chain_required_joint_count(base) == 0);
+    cw_geom_chain_destroy(base);
+
+    cw_geom_tree_destroy(tree);
+}
+
+TEST(an_unresolvable_chain_carries_its_status_and_strings_across_the_abi)
+{
+    cw_geom_tree* tree = build_arm();
+    cw_geom_chain* chain = cw_geom_resolve_chain(tree, "no_such_frame");
+    CHECK(cw_geom_chain_status(chain) == CW_GEOM_ERR_UNKNOWN_FRAME);
+    CHECK(std::strcmp(cw_geom_chain_error_subject(chain), "no_such_frame") == 0);
+    CHECK(std::strlen(cw_geom_chain_error_detail(chain)) > 0);
+    // A failed chain still answers its accessors rather than trapping.
+    CHECK(cw_geom_chain_joint_count(chain) == 0);
+    CHECK(cw_geom_chain_required_joint_count(chain) == 0);
+    CHECK(cw_geom_chain_has_sensor(chain) == 0);
+    cw_geom_chain_destroy(chain);
+    cw_geom_tree_destroy(tree);
+}
+
+TEST(a_null_tree_yields_a_failed_chain_rather_than_a_crash)
+{
+    cw_geom_chain* chain = cw_geom_resolve_chain(nullptr, "forearm");
+    CHECK(chain != nullptr);
+    CHECK(cw_geom_chain_status(chain) != CW_GEOM_OK);
+    cw_geom_chain_destroy(chain);
+
+    // And every accessor tolerates a null handle, like the rest of the ABI.
+    CHECK(cw_geom_chain_status(nullptr) == CW_GEOM_OK);
+    CHECK(std::strcmp(cw_geom_chain_error_subject(nullptr), "") == 0);
+    CHECK(std::strcmp(cw_geom_chain_error_detail(nullptr), "") == 0);
+    CHECK(cw_geom_chain_joint_count(nullptr) == 0);
+    CHECK(std::strcmp(cw_geom_chain_joint_name(nullptr, 0), "") == 0);
+    CHECK(cw_geom_chain_required_joint_count(nullptr) == 0);
+    CHECK(std::strcmp(cw_geom_chain_required_joint(nullptr, 0), "") == 0);
+    CHECK(cw_geom_chain_has_sensor(nullptr) == 0);
+    CHECK(std::strcmp(cw_geom_chain_sensor_name(nullptr), "") == 0);
+    cw_geom_chain_destroy(nullptr);
+    CHECK(true); // reaching here without a crash is the assertion
+}
+
 int main() { return cwtest::run_all("c_api"); }

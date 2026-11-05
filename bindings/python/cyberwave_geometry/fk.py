@@ -17,6 +17,7 @@ from ._native import CQuat, CTransform, CVec3, lib
 from .types import ErrorCode, GeometryError, JointType, Quaternion, Transform, Vector3
 
 __all__ = [
+    "ChainResolution",
     "FramePose",
     "JointDescription",
     "MimicSpec",
@@ -103,6 +104,30 @@ class FramePose:
     available: bool
     transform: Transform | None = None
     missing_joints: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ChainResolution:
+    """The unique base-to-frame path, and the joint state it depends on.
+
+    :meth:`RobotTree.frame_pose` walks this same chain itself, so none of this
+    is needed to produce a pose. It answers what a frame *would* need before
+    any joint state exists -- a catalog row listing which joints must be
+    reported before a frame can be derived at all, and whether it is derivable
+    in the first place. Deriving that from a failed ``frame_pose`` call would
+    mean inventing joint values to ask with.
+    """
+
+    #: Joint names along the chain, root-side first, so a caller can compose
+    #: along it without reversing.
+    joints: tuple[str, ...] = ()
+    #: Set when the target frame is a sensor rather than a link.
+    sensor_name: str | None = None
+    #: Joints whose *reported* position this frame depends on: actuated joints
+    #: only, with a mimic joint replaced by the joint it mimics, since a
+    #: mimic's own position is never published. Sorted, so this is generally
+    #: not :attr:`joints` in another order.
+    required_joints: tuple[str, ...] = ()
 
 
 def _c_transform(t: Transform) -> CTransform:
@@ -233,6 +258,44 @@ class RobotTree:
     @property
     def is_articulated(self) -> bool:
         return self._articulated
+
+    def resolve_chain(self, frame_name: str) -> ChainResolution:
+        """The unique path from :attr:`base_frame` to ``frame_name``.
+
+        Raises :class:`GeometryError` when there is no such path: an unknown
+        frame, a disconnected one, a cycle, a joint type the core cannot
+        compose, or a link claimed by two joints -- that last one refused
+        rather than resolved through whichever joint the description happened
+        to list first.
+        """
+        chain = lib.cw_geom_resolve_chain(self._handle, str(frame_name).encode())
+        if not chain:
+            raise MemoryError("cw_geom_resolve_chain failed")
+        try:
+            status = lib.cw_geom_chain_status(chain)
+            if status != 0:
+                raise GeometryError(
+                    ErrorCode(status),
+                    (lib.cw_geom_chain_error_subject(chain) or b"").decode(),
+                    (lib.cw_geom_chain_error_detail(chain) or b"").decode(),
+                )
+            return ChainResolution(
+                joints=tuple(
+                    lib.cw_geom_chain_joint_name(chain, index).decode()
+                    for index in range(lib.cw_geom_chain_joint_count(chain))
+                ),
+                sensor_name=(
+                    lib.cw_geom_chain_sensor_name(chain).decode()
+                    if lib.cw_geom_chain_has_sensor(chain)
+                    else None
+                ),
+                required_joints=tuple(
+                    lib.cw_geom_chain_required_joint(chain, index).decode()
+                    for index in range(lib.cw_geom_chain_required_joint_count(chain))
+                ),
+            )
+        finally:
+            lib.cw_geom_chain_destroy(chain)
 
     def frame_pose(
         self,

@@ -201,6 +201,15 @@ the caller decides *per frame* what is unavailable. Note that one problem
 cascades: dropping a malformed joint orphans everything below it, so you will
 usually see an `invalid_joint_pose` followed by a `multiple_roots`.
 
+Collected, however, does not mean tolerated. When two joints claim the same
+child link, `build` keeps the first so that the rest of the topology still
+resolves — but `resolve_chain` then *refuses* that link and everything hanging
+below it, rather than composing a pose through whichever joint the description
+happened to list first. Which one wins is an artifact of array order, so a pose
+derived from it would be a guess wearing the clothes of a measurement. Base
+telemetry is unaffected: the robot still reports where it is, it just cannot say
+where its forearm is.
+
 ### Three outcomes, kept distinct
 
 Asking for a frame pose yields one of:

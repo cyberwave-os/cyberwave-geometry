@@ -252,11 +252,13 @@ RobotTree RobotTree::build(const RobotDescription& description)
             tree.errors_.emplace_back(ErrorCode::kAmbiguousParent, joint.child_link,
                                       "link is the child of both '" + tree.joints_[existing->second].name + "' and '" +
                                           joint.name + "'");
+            tree.ambiguous_links_.push_back(joint.child_link);
             continue;
         }
         tree.joint_index_by_child_[joint.child_link] = index;
         joint_indices_by_parent[joint.parent_link].push_back(index);
     }
+    tree.ambiguous_links_ = sorted_unique(std::move(tree.ambiguous_links_));
 
     // Every link mentioned anywhere, so a synthetic `world` parent still
     // participates in root detection.
@@ -386,6 +388,18 @@ Result<ChainResolution> resolve_chain(const RobotTree& tree, const std::string& 
                                                     "cycle through link '" + current + "'");
         }
         seen.insert(current);
+        if (std::binary_search(tree.ambiguous_links().begin(), tree.ambiguous_links().end(), current))
+        {
+            // Two joints claim this link, so the chain to it is not unique. The
+            // builder kept whichever came first in the description purely so the
+            // rest of the tree still builds; deriving a pose from that arbitrary
+            // pick and reporting it as good is precisely the guessed transform
+            // this module refuses to produce.
+            return Result<ChainResolution>::failure(ErrorCode::kAmbiguousParent, frame_name,
+                                                    "link '" + current +
+                                                        "' has more than one parent joint; the chain to this frame "
+                                                        "is not unique");
+        }
         const Joint* joint = tree.joint_by_child(current);
         if (joint == nullptr)
         {

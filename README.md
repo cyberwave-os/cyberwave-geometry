@@ -70,6 +70,17 @@ that need a whole tensor of poses at a time should use a vectorized stack; the
 Python binding ships batched torch kernels checked against these same golden
 vectors.
 
+**The traversal is the core's, not just the arithmetic.** Root detection,
+base-frame resolution through fixed joints, mimic resolution and chain walking
+all live here, which is why a caller's schema reader can stay a pure parser.
+`resolve_chain` exposes the walk on its own — the joints along the path and,
+more usefully, the `required_joints` whose positions a frame depends on, with
+mimic joints replaced by their sources. `compute_frame_pose` walks the same
+chain internally, so this is for callers that must describe a frame *before*
+any joint state exists: a telemetry catalog listing what has to be reported
+before a frame can be derived at all. Deriving that from a failed pose call
+would mean inventing joint values to ask with.
+
 **No dependencies, ever.** Not Eigen, not fmt, not gtest. Everything that
 consumes this — a Python wheel, a WASM bundle, an Android native build — must be
 able to compile it with nothing but a standard library, so adding a dependency
