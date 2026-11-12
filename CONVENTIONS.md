@@ -95,8 +95,10 @@ At **gimbal lock** (pitch = ±π/2) roll and yaw are the same degree of freedom.
 `to_rpy` attributes the whole rotation to yaw and reports roll as zero. The
 angles will not match what you put in, but `from_rpy(to_rpy(q))` still
 reconstructs `q` — which is the property that actually matters. "At lock" means
-`|cos(pitch)| < kMinCosPitch` (§8), so an attitude merely *near* vertical keeps
-its roll.
+the vanishing half-angle pair is shorter than `kPoleHalfAngleTolerance` (§8),
+about 1.4e-14 rad from vertical, so an attitude merely *near* vertical keeps its
+roll. Every angle `to_rpy` and `to_yaw` report is in `(-π, π]`, the pole branch
+included, and `q` and `-q` report the same bits.
 
 ---
 
@@ -258,19 +260,43 @@ blindly, and it is not in radians.
 | -------------------- | ------- | --------------------------------------------------- |
 | `kMinQuaternionNorm` | `1e-9`  | below this a quaternion carries no usable rotation   |
 | `kMinAxisNorm`       | `1e-12` | below this an axis cannot be normalized              |
-| `kMinCosPitch`       | `1e-12` | below this `\|cos(pitch)\|` an rpy split is singular |
+| `kPoleHalfAngleTolerance` | `1e-14` | below this half-angle pair length an rpy split is at gimbal lock |
 | `kMinNearestRotationGap` | `1e-12` | below this eigenvalue gap (relative to the largest entry) the nearest rotation is not unique |
 | golden `tolerance`   | `1e-12` | cross-language comparison budget                     |
 
-`kMinCosPitch` is tested on `cos(pitch)`, taken as `hypot(R00, R10)`, and never
-on `sin(pitch)`. Analytically the two say the same thing; in double they do not.
-1e-7 rad off vertical `sin(pitch)` is `1 - 5e-15`, three ulps from the pole's own
-value, so a test on `sin` cannot tell a steep attitude from a singular one and
-throws away a roll that was still there — which for anything that rebuilds
-through `from_rpy` is a wrong rotation, not a rounding error. `hypot(R00, R10)`
-is `1e-7` with its full relative accuracy. The batched `cyberwave_geometry.torch`
-kernel widens the same threshold to `8 ulp` where the dtype is coarser, because
-at float32 the noise floor of `1 - 2(y^2 + z^2)` is already ~`5e-8`.
+`to_rpy` reads roll and yaw from the quaternion's half-angle pairs, not from the
+rotation matrix. Expanding `q = qz(yaw) qy(pitch) qx(roll)`, `(w - y, z + x)` is
+`A (cos, sin)((yaw + roll) / 2)` and `(w + y, z - x)` is
+`B (cos, sin)((yaw - roll) / 2)`, with `A, B >= 0` and `A * B = cos(pitch)`. `A`
+vanishes at pitch = +π/2 and `B` at -π/2, and that length is what
+`kPoleHalfAngleTolerance` is tested on. Near a pole the vanishing pair's direction
+is poorly determined, but its error moves roll and yaw together and cancels in
+the rotation, so `from_rpy(to_rpy(q))` rebuilds `q` to ~5e-16 at any distance
+from vertical above the tolerance, and to within that distance (≤ 1.4e-14) below
+it. The tolerance only has to clear the rounding noise *at* the pole, which is at
+most ~3.5e-16 for composed quaternions.
+
+The pairs are linear in `q`, so negating `q` moves each `atan2` by π — exact
+in theory, a few ulps off in rounding. The split therefore first picks the one
+of `q` and `-q` whose first nonzero component (in `w, x, y, z` order) is
+positive, and adds `+0.0` to every component, which turns `-0.0` into `+0.0`
+and leaves every other value alone. Negation is exact, so both read the same
+bits, signed zeros included (negation alone would make the zeros of
+`(-1, 0, 0, 0)` read `-0.0`), and a URDF synced from either stores the same
+digits. The matrix route had this for free by being quadratic in `q`.
+
+Two earlier tests got this wrong in opposite directions. Testing `sin(pitch)`:
+1e-7 rad off vertical it is `1 - 5e-15`, three ulps from the pole's own value, so
+a steep attitude read as singular and lost a roll that was still there (CYB-3869).
+Testing `cos(pitch) = hypot(R00, R10) < 1e-12` and reading roll and yaw off the
+matrix: `1 - 2(y^2 + z^2)` carries a few 1e-16 of absolute error, so each angle
+took its own ~1e-16 / cos(pitch) error and the rebuilt rotation was 3.5e-4 off
+just outside the threshold, and still 3.6e-6 at 1e-10 rad, where an 11-digit URDF
+pitch such as `1.57079632679` lands.
+
+The batched `cyberwave_geometry.torch` kernel uses the same split and widens the
+tolerance to `8 ulp` where the dtype is coarser: float64 stays on `1e-14`, and
+float32 moves to ~9.5e-7.
 
 The golden tolerance is *not* exact equality on purpose: libm's `sin`/`cos`
 differ in the last ulp between platforms and languages, and a bit-exact file

@@ -3,6 +3,7 @@
 #include "test_support.hpp"
 
 #include <cmath>
+#include <vector>
 
 using namespace cyberwave::geometry;
 
@@ -235,7 +236,7 @@ TEST(rpy_keeps_the_roll_of_an_attitude_merely_near_the_pole)
     // 1e-7 rad off vertical is not gimbal lock, but sin(pitch) there is
     // 1 - 5e-15 -- within three ulps of the pole's own value. Deciding the
     // singularity on sin threw this roll away and rebuilt a rotation ~1e-7
-    // off; deciding it on cos(pitch) keeps it (CYB-3869).
+    // off (CYB-3869).
     for (double pitch : {kPi / 2 - 1e-7, -kPi / 2 + 1e-7})
     {
         const Rpy original{0.7, pitch, -1.2};
@@ -251,6 +252,129 @@ TEST(rpy_keeps_the_roll_of_an_attitude_merely_near_the_pole)
         // two disagree by the whole of yaw across this band.
         CHECK_NEAR(quat::to_yaw(source).value(), recovered.value().yaw, 1e-12);
     }
+}
+
+TEST(rpy_rebuilds_the_rotation_to_rounding_at_every_distance_from_the_pole)
+{
+    // Read from the rotation matrix, roll and yaw each took an absolute error
+    // of ~1e-16 / cos(pitch) of their own, so just outside the old 1e-12 pole
+    // threshold the rebuilt rotation was 3.5e-4 off, and 1e-10 rad from
+    // vertical still 3.6e-6 -- where an 11-digit URDF pitch such as
+    // 1.57079632679 lands. Read from the half-angle pairs the two errors move
+    // together and cancel in the rotation. Below the pole tolerance roll is
+    // dropped, which costs at most the distance to the pole itself.
+    const Rpy samples[] = {{0.3, 0.0, 1.2}, {-2.9, 0.0, 0.4}, {1.7, 0.0, -3.0}, {0.0, 0.0, 2.2}};
+    for (double offset : {0.0, 1e-16, 1e-15, 1e-14, 3e-14, 1e-13, 3e-13, 1e-12, 3e-12, 1e-11, 1e-10, 1e-9, 1e-7})
+    {
+        for (double pole : {kPi / 2, -kPi / 2})
+        {
+            for (const Rpy& sample : samples)
+            {
+                const double pitch = pole > 0 ? pole - offset : pole + offset;
+                const Quaternion source = quat::from_rpy(sample.roll, pitch, sample.yaw);
+                const auto recovered = quat::to_rpy(source);
+                CHECK(recovered.ok());
+                const Quaternion rebuilt = quat::from_rpy(recovered.value());
+                CHECK_MSG(cwtest::same_rotation(rebuilt, source, 3e-14),
+                          "offset=" + cwtest::to_string(offset) + " pitch=" + cwtest::to_string(pitch) + " rebuilt " +
+                              cwtest::to_string(rebuilt) + " vs " + cwtest::to_string(source));
+                CHECK_NEAR(quat::to_yaw(source).value(), recovered.value().yaw, 0.0);
+            }
+        }
+    }
+}
+
+TEST(rpy_reports_every_angle_in_minus_pi_to_pi)
+{
+    // The pole branch doubles a half angle, which reaches (-2pi, 2pi]; it used
+    // to report that unfolded -- 3pi/2 for this quaternion -- while every other
+    // attitude came back in (-pi, pi].
+    const Quaternion negative_w{.x = 0.5, .y = 0.5, .z = 0.5, .w = -0.5};
+    const auto split = quat::to_rpy(negative_w);
+    CHECK(split.ok());
+    CHECK_NEAR(split.value().pitch, -kPi / 2, 1e-15);
+    CHECK_NEAR(split.value().roll, 0.0, 0.0);
+    CHECK_NEAR(split.value().yaw, -kPi / 2, 1e-15);
+    CHECK(cwtest::same_rotation(quat::from_rpy(split.value()), negative_w, 1e-15));
+    for (double sign : {1.0, -1.0})
+    {
+        for (double pitch : {kPi / 2, 0.4, -kPi / 2})
+        {
+            for (double yaw : {3.0, -3.0, kPi})
+            {
+                const Quaternion q = quat::from_rpy(2.9, pitch, yaw);
+                const Quaternion flipped{.x = sign * q.x, .y = sign * q.y, .z = sign * q.z, .w = sign * q.w};
+                const Rpy out = quat::to_rpy(flipped).value();
+                CHECK(out.roll > -kPi && out.roll <= kPi);
+                CHECK(out.yaw > -kPi && out.yaw <= kPi);
+            }
+        }
+    }
+}
+
+TEST(rpy_of_a_quaternion_and_its_negation_are_bit_identical)
+{
+    // q and -q are the same rotation, so a URDF synced from either must store
+    // the same digits. The matrix route got that for free by being quadratic in
+    // q; the half-angle split is linear in q, so it rests on picking one sign.
+    const auto same_bits = [](double a, double b) { return a == b && std::signbit(a) == std::signbit(b); };
+    std::vector<Quaternion> inputs = {
+        // The identity and the half turns, whose zeros negation turns into -0.0.
+        Quaternion{.x = 0.0, .y = 0.0, .z = 0.0, .w = 1.0},
+        Quaternion{.x = 0.0, .y = 0.0, .z = 0.0, .w = -1.0},
+        Quaternion{.x = 0.0, .y = 1.0, .z = 0.0, .w = 0.0},
+        Quaternion{.x = 0.0, .y = 0.0, .z = 1.0, .w = 0.0},
+        // w == 0, and leading zeros of either sign, where "w >= 0" alone would
+        // not pick one of the pair.
+        Quaternion{.x = 1.0, .y = 0.0, .z = 0.0, .w = 0.0},
+        Quaternion{.x = -0.0, .y = 0.6, .z = -0.8, .w = 0.0},
+        Quaternion{.x = 0.0, .y = -0.0, .z = -1.0, .w = -0.0},
+        Quaternion{.x = 0.5, .y = 0.5, .z = 0.5, .w = -0.5},
+    };
+    for (double roll : {0.4, -2.9, 0.0})
+    {
+        for (double pitch : {-0.5, 1.2, kPi / 2, -kPi / 2, kPi / 2 - 1e-9, -kPi / 2 + 1e-13})
+        {
+            for (double yaw : {0.6, -3.0, kPi})
+            {
+                inputs.push_back(quat::from_rpy(roll, pitch, yaw));
+            }
+        }
+    }
+    for (const Quaternion& q : inputs)
+    {
+        const Rpy a = quat::to_rpy(q).value();
+        const double yaw = quat::to_yaw(q).value();
+        // -q, and every way of signing the zeros of q and -q: +0.0 and -0.0 are
+        // one value, so one rotation, and must store the same digits.
+        for (double sign : {1.0, -1.0})
+        {
+            for (int zero_signs = 0; zero_signs < 16; ++zero_signs)
+            {
+                const auto component = [&](double value, int bit)
+                {
+                    const double signed_value = sign * value;
+                    if (signed_value != 0.0)
+                    {
+                        return signed_value;
+                    }
+                    return (zero_signs >> bit & 1) != 0 ? -0.0 : 0.0;
+                };
+                const Quaternion variant{
+                    .x = component(q.x, 0), .y = component(q.y, 1), .z = component(q.z, 2), .w = component(q.w, 3)};
+                const Rpy b = quat::to_rpy(variant).value();
+                CHECK(same_bits(a.roll, b.roll));
+                CHECK(same_bits(a.pitch, b.pitch));
+                CHECK(same_bits(a.yaw, b.yaw));
+                CHECK(same_bits(yaw, quat::to_yaw(variant).value()));
+            }
+        }
+    }
+    // The identity reads as all +0.0, whichever sign it came in.
+    const Rpy identity = quat::to_rpy(Quaternion{.x = -0.0, .y = 0.0, .z = -0.0, .w = -1.0}).value();
+    CHECK(same_bits(identity.roll, 0.0));
+    CHECK(same_bits(identity.pitch, 0.0));
+    CHECK(same_bits(identity.yaw, 0.0));
 }
 
 TEST(to_rpy_clamps_rather_than_returning_nan_past_the_pole)

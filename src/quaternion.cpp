@@ -16,17 +16,140 @@ namespace quat
 
 namespace
 {
-/// Below this |cos(pitch)| a fixed-XYZ decomposition is genuinely singular.
+constexpr double kPi = 3.14159265358979323846;
+
+/// Below this half-angle magnitude a fixed-XYZ decomposition is at gimbal lock.
 ///
-/// Tested on cos(pitch), never on sin(pitch). The two are the same test
-/// analytically, but only one survives double precision: 1e-7 rad from
-/// vertical sin(pitch) is 1 - 5e-15, three ulps from the pole's own value and
-/// so indistinguishable from it, while hypot(R00, R10) is 1e-7 with its full
-/// relative accuracy. Testing sin declared every attitude within ~1.4e-6 rad
-/// of vertical singular and discarded a roll the caller could still have had
-/// -- a wrong rotation, not a rounding error, for anything that then rebuilds
-/// through from_rpy (CYB-3869).
-constexpr double kMinCosPitch = 1e-12;
+/// The decision is taken on the quantity the split itself divides by -- the
+/// length of the quaternion's (w - y, z + x) pair at pitch = +pi/2, of its
+/// (w + y, z - x) pair at -pi/2 -- not on sin(pitch), and no longer on the
+/// matrix's hypot(R00, R10) either. sin(pitch) cannot tell a steep attitude
+/// from a singular one: 1e-7 rad from vertical it is 1 - 5e-15, three ulps from
+/// the pole's own value, and testing it discarded a roll the caller still had
+/// (CYB-3869). hypot(R00, R10) can tell them apart, but 1 - 2(y^2 + z^2) carries
+/// an absolute error of a few 1e-16, so roll and yaw read from the matrix there
+/// were each off by ~1e-16 / cos(pitch): 3.5e-4 of rotation at the old 1e-12
+/// threshold. The half-angle magnitudes are formed from the quaternion's own
+/// components, with no 1 - ... cancellation, so the split is accurate right up
+/// to the pole and the threshold only has to clear the rounding noise *at* it:
+/// at most 3.2e-16 for from_rpy(r, +/-pi/2, y) over random r and y, so 1e-14
+/// keeps a 30x margin. Below it roll is dropped, which costs at most this much
+/// rotation; above it the round trip is exact to rounding (~5e-16).
+constexpr double kPoleHalfAngleTolerance = 1e-14;
+
+/// Fold an angle from (-2pi, 2pi] into (-pi, pi], the range every branch
+/// of the rpy split reports in.
+double wrap_to_pi(double angle)
+{
+    if (angle > kPi)
+    {
+        return angle - 2.0 * kPi;
+    }
+    if (angle <= -kPi)
+    {
+        return angle + 2.0 * kPi;
+    }
+    return angle;
+}
+
+/// Fixed-XYZ roll/pitch/yaw of a *unit* quaternion; shared by to_rpy and to_yaw
+/// so the two cannot disagree about where the pole starts.
+///
+/// Read from the half-angle sum and difference rather than from the rotation
+/// matrix (after Bernardes & Viollet, PLOS ONE 17(11), 2022). Expanding
+/// q = qz(yaw) * qy(pitch) * qx(roll):
+///
+///   w - y = A cos((yaw + roll) / 2)    z + x = A sin((yaw + roll) / 2)
+///   w + y = B cos((yaw - roll) / 2)    z - x = B sin((yaw - roll) / 2)
+///
+/// with A = sqrt2 cos(pitch/2 + pi/4) and B = sqrt2 sin(pitch/2 + pi/4), both
+/// non-negative for pitch in [-pi/2, pi/2]. So each pair's direction is one
+/// half-angle combination, and its length is what goes to zero at one pole.
+/// Near a pole the vanishing pair's direction is poorly determined, but that
+/// error lands only in the one combination the pair carries (yaw + roll for A,
+/// yaw - roll for B), and that combination's weight in the quaternion is the
+/// pair's own vanishing length -- so the rebuilt rotation stays exact to
+/// rounding. Read from the matrix, roll and yaw each took an independent
+/// ~1e-16 / cos(pitch) error, which no combination cancels.
+/// The one of q and -q whose first nonzero component, in w, x, y, z order, is
+/// positive. Exactly one of the two qualifies (a unit quaternion is never all
+/// zeros), and negation is exact, so q and -q map to the same values. Adding
+/// +0.0 then turns every -0.0 into +0.0 (and leaves every other value alone),
+/// so they map to the same bits too: negation alone would turn the zeros of
+/// (1, 0, 0, 0) into -0.0 for (-1, 0, 0, 0), and the angles read from them
+/// would carry that sign.
+Quaternion canonical_sign(const Quaternion& u)
+{
+    double lead = u.w;
+    if (lead == 0.0)
+    {
+        lead = u.x;
+    }
+    if (lead == 0.0)
+    {
+        lead = u.y;
+    }
+    if (lead == 0.0)
+    {
+        lead = u.z;
+    }
+    const double sign = lead < 0.0 ? -1.0 : 1.0;
+    return Quaternion{.x = sign * u.x + 0.0, .y = sign * u.y + 0.0, .z = sign * u.z + 0.0, .w = sign * u.w + 0.0};
+}
+
+Rpy split_rpy(const Quaternion& q)
+{
+    // q and -q are the same rotation. The matrix route was quadratic in q and so
+    // blind to the sign; the half-angle pairs below are linear, and negating
+    // them moves each atan2 by pi -- exact in theory, not in rounding. Without
+    // a fixed representative, q and -q would report rpy a few ulps apart, and a
+    // URDF synced from either would churn.
+    const Quaternion u = canonical_sign(q);
+    const double sum_x = u.z + u.x;
+    const double sum_y = u.w - u.y;
+    const double diff_x = u.z - u.x;
+    const double diff_y = u.w + u.y;
+    const double a = std::hypot(sum_y, sum_x);
+    const double b = std::hypot(diff_y, diff_x);
+
+    Rpy rpy;
+    // Pitch is not where the precision went: read from the matrix it carries an
+    // absolute error of ~1e-16 at any attitude, the pole included, so it keeps
+    // the formula it always had -- and with it the exact bits a URDF round trip
+    // stores. |cos(pitch)| is the length of the matrix's first column.
+    // atan2 of the pair, never asin(sin_pitch): asin has infinite slope at 1,
+    // so a sin_pitch 2e-16 short of it -- what a double round trip through
+    // from_rpy produces -- comes back 2e-8 short of pi/2, and rebuilding from
+    // that misses the original quaternion by ~7e-9. atan2 stays well
+    // conditioned there, and at the pole itself returns pi/2 to within an ulp,
+    // so nothing needs snapping.
+    const double r00 = 1.0 - 2.0 * (u.y * u.y + u.z * u.z);
+    const double r10 = 2.0 * (u.w * u.z + u.x * u.y);
+    // sin(pitch), clamped: rounding can push a legitimately vertical pitch a
+    // hair past 1.
+    const double sin_pitch = std::clamp(2.0 * (u.w * u.y - u.z * u.x), -1.0, 1.0);
+    rpy.pitch = std::atan2(sin_pitch, std::hypot(r00, r10));
+    if (a < kPoleHalfAngleTolerance)
+    {
+        // pitch = +pi/2: only yaw - roll is defined. Attribute it all to yaw,
+        // with roll zero, which still rebuilds the rotation through from_rpy.
+        rpy.roll = 0.0;
+        rpy.yaw = wrap_to_pi(2.0 * std::atan2(diff_x, diff_y));
+        return rpy;
+    }
+    if (b < kPoleHalfAngleTolerance)
+    {
+        // pitch = -pi/2: only yaw + roll is defined.
+        rpy.roll = 0.0;
+        rpy.yaw = wrap_to_pi(2.0 * std::atan2(sum_x, sum_y));
+        return rpy;
+    }
+    const double half_sum = std::atan2(sum_x, sum_y);
+    const double half_diff = std::atan2(diff_x, diff_y);
+    rpy.roll = wrap_to_pi(half_sum - half_diff);
+    rpy.yaw = wrap_to_pi(half_sum + half_diff);
+    return rpy;
+}
 } // namespace
 
 Quaternion from_wxyz(double w, double x, double y, double z) { return Quaternion{.x = x, .y = y, .z = z, .w = w}; }
@@ -289,49 +412,7 @@ Result<Rpy> to_rpy(const Quaternion& q)
     {
         return Result<Rpy>(unit.error());
     }
-    const Quaternion u = unit.value();
-
-    // The first column of the rotation matrix. |cos(pitch)| is its length, and
-    // yaw is its direction -- see kMinCosPitch for why the singularity is
-    // decided on this and not on sin(pitch).
-    const double r00 = 1.0 - 2.0 * (u.y * u.y + u.z * u.z);
-    const double r10 = 2.0 * (u.w * u.z + u.x * u.y);
-    const double cos_pitch = std::hypot(r00, r10);
-
-    // sin(pitch), clamped: rounding can push a legitimately vertical pitch a
-    // hair past 1.
-    double sin_pitch = 2.0 * (u.w * u.y - u.z * u.x);
-    if (sin_pitch > 1.0)
-    {
-        sin_pitch = 1.0;
-    }
-    if (sin_pitch < -1.0)
-    {
-        sin_pitch = -1.0;
-    }
-
-    Rpy rpy;
-    // atan2 of the pair, never asin(sin_pitch). asin has infinite slope at 1, so
-    // a sin_pitch 2e-16 short of it -- what a double round trip through from_rpy
-    // produces -- comes back 2e-8 short of pi/2, and rebuilding from that misses
-    // the original quaternion by ~7e-9. atan2 stays well conditioned there, and
-    // at the pole itself returns pi/2 to within an ulp, so nothing needs
-    // snapping.
-    rpy.pitch = std::atan2(sin_pitch, cos_pitch);
-    if (cos_pitch < kMinCosPitch)
-    {
-        // Gimbal lock: roll and yaw turn the same axis, so there is no unique
-        // split. Attribute the whole rotation to yaw with roll zero, which
-        // still reconstructs the original quaternion through from_rpy. With
-        // roll pinned to zero the residual is a pure Z turn at either pole, so
-        // the same expression serves both.
-        rpy.roll = 0.0;
-        rpy.yaw = 2.0 * std::atan2(u.z, u.w);
-        return rpy;
-    }
-    rpy.roll = std::atan2(2.0 * (u.w * u.x + u.y * u.z), 1.0 - 2.0 * (u.x * u.x + u.y * u.y));
-    rpy.yaw = std::atan2(r10, r00);
-    return rpy;
+    return split_rpy(unit.value());
 }
 
 Quaternion from_yaw(double yaw)
@@ -347,22 +428,9 @@ Result<double> to_yaw(const Quaternion& q)
     {
         return Result<double>(unit.error());
     }
-    const Quaternion u = unit.value();
-
-    // Same gimbal-lock branch as to_rpy, on the same quantity: at pitch =
-    // +/- pi/2 the planar yaw numerator and denominator both collapse toward
-    // zero, so the atan2 below splits the rotation between roll and yaw in a
-    // way that is platform/compiler-sensitive. Use the same canonical pole
-    // representation as to_rpy instead -- roll zero, the whole remaining
-    // rotation in yaw -- since to_yaw(q) has to equal to_rpy(q).yaw everywhere,
-    // which includes agreeing on where the pole starts.
-    const double r00 = 1.0 - 2.0 * (u.y * u.y + u.z * u.z);
-    const double r10 = 2.0 * (u.w * u.z + u.x * u.y);
-    if (std::hypot(r00, r10) < kMinCosPitch)
-    {
-        return 2.0 * std::atan2(u.z, u.w);
-    }
-    return std::atan2(r10, r00);
+    // The yaw of the full split, pole branch included, so to_yaw(q) equals
+    // to_rpy(q).yaw everywhere -- including on where the pole starts.
+    return split_rpy(unit.value()).yaw;
 }
 
 Result<Matrix3> to_matrix(const Quaternion& q)

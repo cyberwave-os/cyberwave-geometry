@@ -500,3 +500,94 @@ def test_to_rpy_keeps_the_roll_of_an_attitude_merely_near_the_pole(pitch):
     assert recovered.yaw == pytest.approx(-1.2, abs=1e-8)
     # to_yaw promises to equal to_rpy(q).yaw everywhere, this band included.
     assert quat.to_yaw(original) == pytest.approx(recovered.yaw, abs=1e-12)
+
+
+@pytest.mark.parametrize("pole", [math.pi / 2, -math.pi / 2])
+@pytest.mark.parametrize(
+    "offset", [0.0, 1e-16, 1e-15, 1e-14, 3e-14, 1e-13, 1e-12, 3e-12, 1e-11, 1e-10, 1e-9]
+)
+def test_to_rpy_rebuilds_the_rotation_at_every_distance_from_the_pole(pole, offset):
+    """The split rebuilds its quaternion to rounding however close to vertical.
+
+    Read off the rotation matrix, roll and yaw each carried an error of
+    ~1e-16 / cos(pitch): 3.5e-4 of rotation just outside the old 1e-12 pole
+    test, still 3.6e-6 at 1e-10 rad -- where an 11-digit URDF pitch such as
+    1.57079632679 lands. Below the pole tolerance the roll is dropped, which
+    costs at most the distance to the pole itself.
+    """
+    pitch = pole - math.copysign(offset, pole)
+    for roll, yaw in ((0.3, 1.2), (-2.9, 0.4), (1.7, -3.0)):
+        original = quat.from_rpy(roll, pitch, yaw)
+        recovered = quat.to_rpy(original)
+        rebuilt = quat.from_rpy(recovered.roll, recovered.pitch, recovered.yaw)
+        sign = (
+            1.0
+            if rebuilt.w * original.w
+            + rebuilt.x * original.x
+            + rebuilt.y * original.y
+            + rebuilt.z * original.z
+            >= 0
+            else -1.0
+        )
+        for axis in ("w", "x", "y", "z"):
+            assert sign * getattr(rebuilt, axis) == pytest.approx(
+                getattr(original, axis), abs=3e-14
+            )
+        assert quat.to_yaw(original) == recovered.yaw
+
+
+def _bits(value: float) -> tuple[float, bool]:
+    return value, math.copysign(1.0, value) < 0
+
+
+_SIGN_CASES = [
+    # The identity and the half turns, whose zeros negation turns into -0.0.
+    Quaternion(x=0.0, y=0.0, z=0.0, w=1.0),
+    Quaternion(x=0.0, y=0.0, z=0.0, w=-1.0),
+    Quaternion(x=0.0, y=1.0, z=0.0, w=0.0),
+    Quaternion(x=0.0, y=0.0, z=1.0, w=0.0),
+    # w == 0 with leading zeros of either sign, where "w >= 0" alone would not
+    # pick one of the pair.
+    Quaternion(x=1.0, y=0.0, z=0.0, w=0.0),
+    Quaternion(x=-0.0, y=0.6, z=-0.8, w=0.0),
+    Quaternion(x=0.0, y=-0.0, z=-1.0, w=-0.0),
+    Quaternion(x=0.5, y=0.5, z=0.5, w=-0.5),
+    quat.from_rpy(0.4, -0.5, 0.6),
+    quat.from_rpy(-2.9, math.pi / 2, 3.0),
+    quat.from_rpy(0.4, -math.pi / 2 + 1e-13, -3.0),
+    quat.from_rpy(1.7, math.pi / 2 - 1e-9, math.pi),
+]
+
+
+@pytest.mark.parametrize("q", _SIGN_CASES)
+def test_to_rpy_of_a_quaternion_and_its_negation_are_bit_identical(q):
+    """q and -q are one rotation, so a URDF synced from either stores one rpy.
+
+    The matrix route was quadratic in q and so blind to the sign; the
+    half-angle split is linear in it and rests on the core picking one sign.
+    """
+    a, yaw = quat.to_rpy(q), quat.to_yaw(q)
+    # -q, and every way of signing the zeros of q and -q: +0.0 and -0.0 are
+    # one value, so one rotation, and must store the same digits.
+    for sign in (1.0, -1.0):
+        for zero_signs in range(16):
+            parts = {}
+            for bit, axis in enumerate(("x", "y", "z", "w")):
+                value = sign * getattr(q, axis)
+                if value == 0.0:
+                    value = -0.0 if zero_signs >> bit & 1 else 0.0
+                parts[axis] = value
+            variant = Quaternion(**parts)
+            b = quat.to_rpy(variant)
+            for axis in ("roll", "pitch", "yaw"):
+                assert _bits(getattr(a, axis)) == _bits(getattr(b, axis)), (
+                    variant,
+                    axis,
+                )
+            assert _bits(yaw) == _bits(quat.to_yaw(variant)), variant
+
+
+def test_to_rpy_of_the_identity_is_positive_zero_whichever_sign_it_came_in():
+    angles = quat.to_rpy(Quaternion(x=-0.0, y=0.0, z=-0.0, w=-1.0))
+    for axis in ("roll", "pitch", "yaw"):
+        assert _bits(getattr(angles, axis)) == (0.0, False), axis

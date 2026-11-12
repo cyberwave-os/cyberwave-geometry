@@ -12,6 +12,20 @@
 # consumer back, not about what the sources need.
 cmake_minimum_required(VERSION 3.14)
 
+# 0.2.7: quat::to_rpy and quat::to_yaw read roll and yaw from the quaternion's
+#        half-angle pairs instead of the rotation matrix. Read off the matrix,
+#        each angle carried its own ~1e-16 / cos(pitch) error, so from_rpy of
+#        the result missed the input by up to 3.5e-4 just outside the old
+#        cos(pitch) < 1e-12 pole test (3.6e-6 at 1e-10 rad from vertical). The
+#        round trip is now exact to rounding (~5e-16) everywhere off the pole,
+#        and the pole tolerance moved to 1e-14 on the vanishing pair's length
+#        (about 1.4e-14 rad), so the roll dropped there costs at most that much.
+#        The pole branch also folds its yaw into (-pi, pi] like every other
+#        branch; golden quat.to_rpy/to_yaw.negative_w moved from 3pi/2 to -pi/2,
+#        the same rotation. The split reads q and -q through one sign (first
+#        nonzero of w, x, y, z positive, every -0.0 made +0.0), so both report
+#        the same bits, as the matrix route did. The torch kernel moved with
+#        it. Other values move in the last ulp only.
 # 0.2.6: exposed fk::resolve_chain over the C ABI (cw_geom_resolve_chain and
 #        the cw_geom_chain_* accessors) and the Python binding
 #        (RobotTree.resolve_chain) -- compute_frame_pose has always walked this
@@ -53,7 +67,7 @@ cmake_minimum_required(VERSION 3.14)
 # whenever numeric behaviour changes and the patch when the surface grows, so a
 # stale artifact -- a wheel or a Docker layer built before the change -- fails
 # on its version pin rather than at the call site with an AttributeError.
-project(CyberwaveGeometry VERSION 0.2.6 LANGUAGES CXX)
+project(CyberwaveGeometry VERSION 0.2.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

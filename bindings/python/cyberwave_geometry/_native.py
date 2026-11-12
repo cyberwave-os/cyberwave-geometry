@@ -317,7 +317,10 @@ def _declare() -> None:
 #: cw_geom_resolve_chain -- the failure mode the gate exists to prevent. Raise
 #: it whenever this binding starts calling an entry point an earlier patch
 #: release did not have; a minor bump resets the whole tuple in one edit.
-REQUIRED_CORE_MINIMUM = (0, 2, 6)
+#: Raise it too when ``cyberwave_geometry.torch`` mirrors a numeric change of
+#: the core, or the two would disagree under one install: 0.2.7 moved
+#: quat::to_rpy to the half-angle split that ``quat_to_euler_xyz`` now uses.
+REQUIRED_CORE_MINIMUM = (0, 2, 7)
 
 #: (major, minor) the core must match exactly.
 REQUIRED_CORE_VERSION = REQUIRED_CORE_MINIMUM[:2]

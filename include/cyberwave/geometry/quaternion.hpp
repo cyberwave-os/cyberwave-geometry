@@ -104,7 +104,10 @@ Quaternion from_rpy(const Rpy& rpy);
 
 /// Inverse of from_rpy. At a pitch of +/- pi/2 (gimbal lock) roll and yaw are
 /// not separable; the whole rotation is reported as yaw with roll zero, which
-/// still round-trips through from_rpy to the same quaternion.
+/// still round-trips through from_rpy to the same quaternion. Off the pole
+/// from_rpy(to_rpy(q)) rebuilds q to rounding however close to vertical. Roll
+/// and yaw are in (-pi, pi], pitch in [-pi/2, pi/2], and q and -q give the same
+/// bits. CONVENTIONS.md section 8.
 Result<Rpy> to_rpy(const Quaternion& q);
 
 /// Rotation about +Z only. Cheaper and exactly reversible against to_yaw().

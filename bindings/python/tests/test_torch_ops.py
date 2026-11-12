@@ -281,11 +281,11 @@ def test_quat_to_euler_matches_the_scalar_core(golden, device, dtype):
 def test_quat_to_euler_keeps_the_roll_merely_near_the_pole():
     """float64 only, and that is the point.
 
-    The batched kernel decides the singularity on cos(pitch) exactly as the
-    scalar core does, so 1e-7 rad off vertical it still returns the roll it was
-    given. At float32 that roll lives below the epsilon of
-    ``1 - 2(y^2 + z^2)``, which is why this case is not in the golden file --
-    see the note in ``tests/golden_ops.cpp``.
+    The batched kernel reads the angles from the same half-angle pairs and
+    decides the pole on the same tolerance as the scalar core, so 1e-7 rad off
+    vertical it still returns the roll it was given. At float32 that roll is
+    below what the dtype resolves, which is why this case is not in the golden
+    file -- see the note in ``tests/golden_ops.cpp``.
     """
     from cyberwave_geometry import quaternion as scalar
 
@@ -300,6 +300,109 @@ def test_quat_to_euler_keeps_the_roll_merely_near_the_pole():
         assert angles[0].item() == pytest.approx(expected.roll, abs=1e-12)
         assert angles[1].item() == pytest.approx(expected.pitch, abs=1e-12)
         assert angles[2].item() == pytest.approx(expected.yaw, abs=1e-12)
+
+
+@pytest.mark.parametrize("pole", [math.pi / 2, -math.pi / 2])
+def test_quat_to_euler_matches_the_scalar_core_at_every_distance_from_the_pole(pole):
+    """float64, swept from the pole itself out to 1e-9 rad off it.
+
+    Pins the kernel to the core's pole tolerance and to its half-angle split:
+    either one drifting apart shows up here as a different roll/yaw pair, and
+    a matrix-read split as a rebuilt rotation off by up to 3.5e-4.
+    """
+    from cyberwave_geometry import quaternion as scalar
+
+    for offset in (
+        0.0,
+        1e-16,
+        1e-15,
+        1e-14,
+        3e-14,
+        1e-13,
+        1e-12,
+        3e-12,
+        1e-11,
+        1e-10,
+        1e-9,
+    ):
+        pitch = pole - math.copysign(offset, pole)
+        for roll, yaw in ((0.3, 1.2), (-2.9, 0.4), (1.7, -3.0)):
+            original = scalar.from_rpy(roll, pitch, yaw)
+            expected = scalar.to_rpy(original)
+            angles = cwt.quat_to_euler_xyz(
+                torch.tensor(
+                    [[original.w, original.x, original.y, original.z]],
+                    dtype=torch.float64,
+                )
+            )[0]
+            assert angles[0].item() == pytest.approx(expected.roll, abs=1e-12), offset
+            assert angles[1].item() == pytest.approx(expected.pitch, abs=1e-12), offset
+            assert angles[2].item() == pytest.approx(expected.yaw, abs=1e-12), offset
+            rebuilt = cwt.quat_from_euler_xyz(angles[0:1], angles[1:2], angles[2:3])[0]
+            source = torch.tensor(
+                [original.w, original.x, original.y, original.z], dtype=torch.float64
+            )
+            error = min(
+                float((rebuilt - source).abs().max()),
+                float((rebuilt + source).abs().max()),
+            )
+            assert error < 3e-14, (offset, error)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_quat_to_euler_of_a_quaternion_and_its_negation_are_bit_identical(dtype):
+    """Same sign canonicalization as the core, so -q reads q's exact bits.
+
+    Includes w == 0 rows with leading zeros of either sign, where "w >= 0" alone
+    would not pick one of the pair.
+    """
+    from cyberwave_geometry import Quaternion
+    from cyberwave_geometry import quaternion as scalar
+
+    rows = [
+        # The identity and the half turns, whose zeros negation turns into -0.0.
+        [1.0, 0.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, -0.0, 0.6, -0.8],
+        [-0.0, 0.0, -0.0, -1.0],
+        [-0.5, 0.5, 0.5, 0.5],
+    ]
+    for roll, pitch, yaw in (
+        (0.4, -0.5, 0.6),
+        (-2.9, math.pi / 2, 3.0),
+        (0.4, -math.pi / 2 + 1e-13, -3.0),
+        (1.7, math.pi / 2 - 1e-9, math.pi),
+    ):
+        q = scalar.from_rpy(roll, pitch, yaw)
+        rows.append([q.w, q.x, q.y, q.z])
+    quats = torch.tensor(rows, dtype=dtype)
+    positive = cwt.quat_to_euler_xyz(quats)
+    # -q, and every way of signing the zeros of q and -q: +0.0 and -0.0 are one
+    # value, so one rotation, and must store the same digits.
+    for sign in (1.0, -1.0):
+        for zero_signs in range(16):
+            bits = torch.tensor([(zero_signs >> bit) & 1 for bit in range(4)])
+            zeros = torch.where(bits.bool(), -0.0, 0.0).to(dtype)
+            signed = sign * quats
+            variant = torch.where(signed == 0, zeros, signed)
+            angles = cwt.quat_to_euler_xyz(variant)
+            assert torch.equal(positive, angles), (sign, zero_signs)
+            assert torch.equal(torch.signbit(positive), torch.signbit(angles)), (
+                sign,
+                zero_signs,
+            )
+    # The identity reads as all +0.0, whichever sign it came in.
+    assert not torch.signbit(positive[0:2]).any()
+    assert torch.equal(positive[0:2], torch.zeros(2, 3, dtype=dtype))
+    if dtype == torch.float64:
+        for row, angles in zip(rows, positive, strict=True):
+            expected = scalar.to_rpy(Quaternion(x=row[1], y=row[2], z=row[3], w=row[0]))
+            assert angles.tolist() == pytest.approx(
+                [expected.roll, expected.pitch, expected.yaw], abs=1e-12
+            )
 
 
 def test_quat_to_euler_reconstructs_at_gimbal_lock_where_mjlab_does_not():

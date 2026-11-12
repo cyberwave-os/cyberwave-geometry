@@ -363,52 +363,82 @@ def _quat_to_euler_xyz(q: Tensor) -> Tensor:
     0.900, and rebuilding from it gives the wrong quaternion.
 
     So the pole is handled the way the scalar core handles it: attribute the
-    whole rotation to yaw, report roll as zero, which does reconstruct. The two
-    paths then agree everywhere, which is the point of one shared module.
-    Outside the pole this is the same atan2 pair as before, so ordinary
-    attitudes are untouched -- and the pole is decided on cos(pitch), so "near
-    the pole" means near it, not merely too close to tell apart in sin(pitch)
-    (see ``kMinCosPitch`` in the scalar core). How near is dtype-dependent; the
-    threshold below says why.
+    whole rotation to yaw, report roll as zero, which does reconstruct. And
+    off the pole the angles come from the same place the core takes them --
+    the quaternion's half-angle pairs, not the rotation matrix (see
+    ``split_rpy`` in ``src/quaternion.cpp``). Expanding
+    q = qz(yaw) qy(pitch) qx(roll)::
+
+        (w - y, z + x) = A (cos, sin)((yaw + roll) / 2)
+        (w + y, z - x) = B (cos, sin)((yaw - roll) / 2)
+
+    with A, B >= 0; A vanishes at pitch = +pi/2 and B at -pi/2. Near a pole
+    the vanishing pair's direction is poorly determined, but its error moves
+    roll and yaw together and cancels in the rotation; read off the matrix,
+    roll and yaw each took an error of ~eps / cos(pitch) of their own. Every
+    angle is folded into (-pi, pi], pole branch included, and q and -q give the
+    same bits.
     """
     # Normalized first, exactly as _quat_to_matrix is, and for the same reason:
     # the scalar quat::to_rpy opens with normalize(), so skipping it here is a
-    # silent divergence rather than an optimization. The formula below is not
-    # scale-invariant -- sin_pitch scales as |q|^2 while the 1.0 in each atan2
-    # denominator does not, so a non-unit input both shifts the angles and, once
-    # |q|^2 * |sin_pitch| reaches 1, trips `locked` into reporting a gimbal lock
-    # that is not there.
+    # silent divergence rather than an optimization. The formulas below are not
+    # scale-invariant: sin_pitch scales as |q|^2 while the 1.0 in r00 does not,
+    # and the pole test compares A and B against a fixed threshold, so a
+    # non-unit input would both shift the angles and move where the pole starts.
     q = _quat_normalize(q)
+    # q and -q are the same rotation, but the half-angle pairs are linear in q
+    # and negating them moves each atan2 by pi -- exact in theory, a few ulps
+    # apart in rounding. So, as in the core's canonical_sign, flip to the one
+    # of the pair whose first nonzero component (w, x, y, z order) is positive.
+    # Negation is exact, so q and -q read the same values; adding +0.0 turns
+    # every -0.0 into +0.0, so they read the same bits too (negation alone
+    # gives (-1, 0, 0, 0) zeros of -0.0, and the angles would carry that sign).
+    lead = q[..., 3]
+    for component in (2, 1, 0):
+        lead = torch.where(q[..., component] != 0, q[..., component], lead)
+    q = torch.where((lead < 0).unsqueeze(-1), -q, q) + 0.0
     w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    sin_pitch = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0)
-    # First column of the rotation matrix: |cos(pitch)| is its length, yaw its
-    # direction.
-    r00 = 1.0 - 2.0 * (y * y + z * z)
-    r10 = 2.0 * (w * z + x * y)
-    cos_pitch = torch.hypot(r00, r10)
+    sum_x = z + x
+    sum_y = w - y
+    diff_x = z - x
+    diff_y = w + y
+    a = torch.hypot(sum_y, sum_x)
+    b = torch.hypot(diff_y, diff_x)
 
-    # The pole is decided on cos(pitch), whose noise floor is a few ulp of 1 and
-    # so depends on the dtype -- unlike the flat 1e-12 the scalar core can afford
-    # in double. At float32 the at-pole hypot is ~5e-8, five hundred times the
-    # scalar threshold, so a fixed 1e-12 would never fire and the kernel would
-    # read a real roll and yaw out of rounding noise: pi and pi for a rotation
-    # whose roll is zero. Hence max(scalar threshold, 8 ulp), which leaves
-    # float64 on exactly the core's 1e-12 and widens only where the precision to
-    # resolve the pole does not exist.
+    # The pole tolerance only has to clear the rounding noise *at* the pole,
+    # which is a fraction of an ulp to ~1.6 ulp of the dtype for composed
+    # quaternions. Hence max(scalar threshold, 8 ulp): float64 stays on exactly
+    # the core's 1e-14, and float32 widens to ~9.5e-7, where a fixed 1e-14 would
+    # never fire and the kernel would read a real roll and yaw out of rounding
+    # noise.
     one = torch.ones((), dtype=q.dtype, device=q.device)
     ulp = torch.nextafter(one, one + one) - one
-    locked = cos_pitch < torch.clamp(8.0 * ulp, min=1e-12)
+    tolerance = torch.clamp(8.0 * ulp, min=1e-14)
+    up = a < tolerance
+    down = (b < tolerance) & ~up
 
-    roll = torch.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
-    yaw = torch.atan2(r10, r00)
+    # Pitch keeps the matrix formula, as in the core: its absolute error is
+    # ~eps at any attitude, so it never needed the half-angle pairs. atan2 of
+    # the pair rather than asin(sin_pitch): asin has infinite slope at 1, so a
+    # sin_pitch 2e-16 short of it comes back 2e-8 short of pi/2, and rebuilding
+    # from that misses the original quaternion by ~7e-9.
+    sin_pitch = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0)
+    r00 = 1.0 - 2.0 * (y * y + z * z)
+    r10 = 2.0 * (w * z + x * y)
+    pitch = torch.atan2(sin_pitch, torch.hypot(r00, r10))
+    half_sum = torch.atan2(sum_x, sum_y)
+    half_diff = torch.atan2(diff_x, diff_y)
+    roll = half_sum - half_diff
+    yaw = half_sum + half_diff
 
-    # atan2 of the pair rather than asin(sin_pitch): asin has infinite slope at
-    # 1, so a sin_pitch 2e-16 short of it comes back 2e-8 short of pi/2, and
-    # rebuilding from that misses the original quaternion by ~7e-9. The scalar
-    # core does the same, which is what lets the two agree to 1e-12 here.
-    pitch = torch.atan2(sin_pitch, cos_pitch)
-    roll = torch.where(locked, torch.zeros_like(roll), roll)
-    yaw = torch.where(locked, 2.0 * torch.atan2(z, w), yaw)
+    roll = torch.where(up | down, torch.zeros_like(roll), roll)
+    yaw = torch.where(up, 2.0 * half_diff, yaw)
+    yaw = torch.where(down, 2.0 * half_sum, yaw)
+    two_pi = 2.0 * math.pi
+    roll = torch.where(roll > math.pi, roll - two_pi, roll)
+    roll = torch.where(roll <= -math.pi, roll + two_pi, roll)
+    yaw = torch.where(yaw > math.pi, yaw - two_pi, yaw)
+    yaw = torch.where(yaw <= -math.pi, yaw + two_pi, yaw)
     return torch.stack([roll, pitch, yaw], dim=-1)
 
 
